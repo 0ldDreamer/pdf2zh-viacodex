@@ -2,9 +2,13 @@
 
 面向 Windows 的英文论文 PDF 翻译工具：**pdf2zh-next 负责解析和排版，官方 Codex CLI 负责翻译**。使用自己的 ChatGPT 账号登录，无需配置 API Key；可用模型和额度取决于账号权限与套餐。
 
+主界面：
+
 ![图形界面](docs/images/main-window.png)
 
-截图中的文件与保存路径仅作示例。
+翻译效果预览：
+
+![翻译效果预览](docs/images/result-preview.png)
 
 ## 功能
 
