@@ -97,6 +97,13 @@ def compose_compare(translated, original, indices, target):
         result.save(target, garbage=4, deflate=True)
 
 
+def report_rate_limit_notices(progress, seen):
+    notices = progress.get('rate_limit_notices', [])
+    for message in notices[seen:]:
+        print(message, flush=True)
+    return len(notices)
+
+
 def main():
     parser=argparse.ArgumentParser(description='pdf2zh_next + Codex：英文论文译为中文 PDF')
     parser.add_argument('input_pdf',type=Path)
@@ -178,13 +185,15 @@ def main():
     manifest_file.write_text(json.dumps(manifest,ensure_ascii=False,indent=2),encoding='utf-8')
     try:
         preload_models()
+        progress_file=destination/'progress.json'
+        seen_notices=0
         with log.open('wb') as output_log:
             result=subprocess.Popen(command,cwd=ROOT,stdout=output_log,stderr=subprocess.STDOUT)
             last_progress=None
             while result.poll() is None:
-                progress_file=destination/'progress.json'
                 try:
                     progress=json.loads(progress_file.read_text(encoding='utf-8'))
+                    seen_notices=report_rate_limit_notices(progress, seen_notices)
                     summary=(progress['translated'],progress['cache_hits'],progress['active_batches'],progress.get('processed_paragraphs',0),progress.get('total_paragraphs',0))
                     if summary[4] > 0:
                         message=f"翻译进度：段落处理 {summary[3]}/{summary[4]}，新增译文 {summary[0]} 段，缓存 {summary[1]} 段，并行 {summary[2]} 批。"
@@ -196,14 +205,14 @@ def main():
                 except (OSError,ValueError,KeyError): pass
                 time.sleep(1)
             result.wait()
-        if (destination/'batch-failed.json').exists():
-            raise RuntimeError('批量翻译存在失败段落，已阻止不完整交付。')
-        progress_file=destination/'progress.json'
         if progress_file.exists():
             progress=json.loads(progress_file.read_text(encoding='utf-8'))
+            report_rate_limit_notices(progress, seen_notices)
             manifest['batch_statistics']=progress
-            if progress.get('failed_batches',0):
-                raise RuntimeError('批量翻译有失败段落，已阻止不完整交付。')
+        if (destination/'batch-failed.json').exists():
+            raise RuntimeError('批量翻译存在失败段落，已阻止不完整交付。')
+        if manifest.get('batch_statistics', {}).get('failed_batches', 0):
+            raise RuntimeError('批量翻译有失败段落，已阻止不完整交付。')
         if sha256(source)!=original_hash:
             raise RuntimeError('原始文件校验异常。')
         pdfs=list(rendered.glob('*.pdf'))

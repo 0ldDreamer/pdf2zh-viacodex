@@ -1,5 +1,7 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 import concurrent.futures
+from contextlib import redirect_stdout
+import io
 import json
 import os
 from pathlib import Path
@@ -12,9 +14,9 @@ from unittest.mock import patch
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]/'app'))
 import runtime
 runtime.prepare_environment()
-from translate_pdf import selected_source_pages, compose_compare, remove_margin_numbers, sha256
+from translate_pdf import selected_source_pages, compose_compare, remove_margin_numbers, sha256, report_rate_limit_notices
 from model_catalog import normalize_models, save_translation_selection
-from batch_translate import cache_key, validate_results, BatchManager
+from batch_translate import BatchManager, CodexRateLimitError, cache_key, validate_results
 import fitz
 
 
@@ -127,6 +129,143 @@ class CoreTests(unittest.TestCase):
             finally:
                 release.set()
                 manager.pool.shutdown(wait=True)
+
+    def test_rate_limit_combines_cooldowns_for_the_same_round(self):
+        profile = {'model': 'test', 'model_reasoning_effort': 'low', 'model_provider': 'openai'}
+        with (
+            patch('batch_translate.translation_codex', return_value=['test']),
+            patch('batch_translate.translation_profile', return_value=(profile, 'test')),
+            patch('batch_translate.time.monotonic', side_effect=[100, 102, 103, 151, 161]),
+            redirect_stdout(io.StringIO()) as translation_log,
+        ):
+            manager = BatchManager(self.root / 'job', cache_path=self.root / 'cache.db')
+            self.addCleanup(manager.pool.shutdown)
+            manager.limit_requests('a', 44)
+            manager.limit_requests('b', 42)
+            self.assertEqual(manager.stats['batch_limit'], 4)
+            self.assertEqual(len(manager.stats['rate_limit_notices']), 1)
+            manager.limit_requests('c', 48)
+            self.assertEqual(manager.resume_at, 151)
+            manager.limit_requests('d', None)
+            self.assertEqual(manager.resume_at, 161)
+            self.assertEqual(manager.stats['batch_limit'], 2)
+            manager.limit_requests('e', None)
+            self.assertEqual(manager.stats['batch_limit'], 1)
+        with redirect_stdout(io.StringIO()) as gui_log:
+            seen = report_rate_limit_notices(manager.stats, 0)
+            self.assertEqual(report_rate_limit_notices(manager.stats, seen), seen)
+        self.assertIn('并行上限由 8 批降至 4 批', translation_log.getvalue())
+        self.assertEqual(gui_log.getvalue().count('并行上限由 8 批降至 4 批'), 1)
+        self.assertIn('预计 48 秒后', gui_log.getvalue())
+
+    def test_rate_limit_pauses_queued_requests_and_limits_new_slots(self):
+        profile = {'model': 'test', 'model_reasoning_effort': 'low', 'model_provider': 'openai'}
+        entered = {key: threading.Event() for key in 'abc'}
+        releases = {key: threading.Event() for key in 'ab'}
+
+        def runner(sources, identifier):
+            entered[identifier].set()
+            if identifier in releases and not releases[identifier].wait(5):
+                raise RuntimeError('test did not release the request')
+            return sources, {}
+
+        with (
+            patch('batch_translate.CONCURRENCY', 2),
+            patch('batch_translate.translation_codex', return_value=['test']),
+            patch('batch_translate.translation_profile', return_value=(profile, 'test')),
+            redirect_stdout(io.StringIO()),
+            concurrent.futures.ThreadPoolExecutor(max_workers=3) as callers,
+        ):
+            manager = BatchManager(self.root / 'job', runner=runner, cache_path=self.root / 'cache.db')
+            self.addCleanup(manager.pool.shutdown)
+            try:
+                a = callers.submit(manager.request, {'p0': 'a'}, 'a')
+                self.assertTrue(entered['a'].wait(3))
+                manager.limit_requests('a', 60)
+                b = callers.submit(manager.request, {'p0': 'b'}, 'b')
+                releases['a'].set()
+                a.result(timeout=3)
+                self.assertFalse(entered['b'].wait(0.1))
+                with manager.ready:
+                    manager.resume_at = 0
+                    manager.ready.notify_all()
+                self.assertTrue(entered['b'].wait(3))
+                c = callers.submit(manager.request, {'p0': 'c'}, 'c')
+                self.assertFalse(entered['c'].wait(0.1))
+                releases['b'].set()
+                b.result(timeout=3)
+                c.result(timeout=3)
+                self.assertEqual(manager.stats['active_batches'], 0)
+            finally:
+                for release in releases.values():
+                    release.set()
+                with manager.ready:
+                    manager.resume_at = 0
+                    manager.ready.notify_all()
+
+    def test_rate_limit_from_cli_stderr_replays_only_failed_call_once(self):
+        profile = {'model': 'test', 'model_reasoning_effort': 'low', 'model_provider': 'openai'}
+        cli = self.root / 'fake_cli.py'
+        cli.write_text("""import json
+from pathlib import Path
+import sys
+import time
+
+out = Path(sys.argv[sys.argv.index('-o') + 1])
+sources = json.load(sys.stdin)
+name = out.parent.name
+if 'quota' in name:
+    print('HTTP 429 insufficient_quota', file=sys.stderr, flush=True)
+    sys.exit(1)
+print('retrying sampling request (1/5 in 30ms)... last status: 429 Too Many Requests',
+      file=sys.stderr, flush=True)
+if name == 'batch-cli-recovers':
+    release = out.parent / 'allow-completion'
+    end = time.monotonic() + 5
+    while not release.exists() and time.monotonic() < end:
+        time.sleep(0.01)
+    if not release.exists():
+        sys.exit(2)
+if 'persistent' in name or ('replay' in name and not name.endswith('-rate-limit-retry')):
+    print(json.dumps({'type': 'turn.failed', 'error': {'message': 'HTTP 429 Too Many Requests'}}))
+    sys.exit(1)
+out.write_text(json.dumps(sources), encoding='utf-8')
+print(json.dumps({'type': 'turn.completed'}))
+""", encoding='utf-8')
+        (self.root / 'tmp').mkdir()
+        sources = {'p0': 'Translation sample {v1}'}
+        with (
+            patch('batch_translate.ROOT', self.root),
+            patch('batch_translate.translation_codex', return_value=[sys.executable, '-B', str(cli)]),
+            patch('batch_translate.translation_profile', return_value=(profile, 'test')),
+            (self.root / 'translation.log').open('w', encoding='utf-8') as translation_log,
+            redirect_stdout(translation_log),
+        ):
+            manager = BatchManager(self.root / 'job', cache_path=self.root / 'cache.db')
+            self.addCleanup(manager.pool.shutdown)
+            observe = manager.limit_requests
+
+            def allow_completion(identifier, delay):
+                observe(identifier, delay)
+                (self.root / 'tmp' / ('batch-' + identifier) / 'allow-completion').touch()
+
+            with patch.object(manager, 'limit_requests', side_effect=allow_completion):
+                self.assertEqual(manager.request(sources, 'cli-recovers')[0], sources)
+            self.assertFalse((self.root / 'tmp/batch-cli-recovers-rate-limit-retry').exists())
+            self.assertEqual(manager.request(sources, 'replay')[0], sources)
+            self.assertTrue((self.root / 'tmp/batch-replay-rate-limit-retry/result.json').is_file())
+            self.assertIn('429 Too Many Requests', (self.root / 'tmp/batch-replay/stderr.log').read_text(encoding='utf-8'))
+            with self.assertRaises(CodexRateLimitError):
+                manager.request(sources, 'persistent')
+            self.assertEqual(len(list((self.root / 'tmp').glob('batch-persistent*'))), 2)
+            rounds = manager.rate_limit_rounds
+            with self.assertRaisesRegex(RuntimeError, 'Codex 调用失败'):
+                manager.request(sources, 'quota')
+            self.assertEqual(manager.rate_limit_rounds, rounds)
+            self.assertFalse((self.root / 'tmp/batch-quota-rate-limit-retry').exists())
+        log = (self.root / 'translation.log').read_text(encoding='utf-8')
+        self.assertIn('Codex 请求触发限流（HTTP 429）', log)
+        self.assertEqual(log.count('已排队自动补跑一次'), 2)
 
     def test_validation_retries_only_invalid_paragraph_and_keeps_cache(self):
         profile={'model':'unit-model','model_reasoning_effort':'low','model_provider':'openai'}
