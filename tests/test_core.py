@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 import concurrent.futures
-from contextlib import redirect_stdout
+from contextlib import ExitStack, redirect_stdout
 import io
 import json
 import os
@@ -267,6 +267,113 @@ print(json.dumps({'type': 'turn.completed'}))
         self.assertIn('Codex 请求触发限流（HTTP 429）', log)
         self.assertEqual(log.count('已排队自动补跑一次'), 2)
 
+    def test_timeout_replay_processes_choose_valid_winner_and_release_slots(self):
+        profile = {'model': 'test', 'model_reasoning_effort': 'low', 'model_provider': 'openai'}
+        cli = self.root / 'fake_timeout_cli.py'
+        cli.write_text("""import json
+from pathlib import Path
+import sys
+import time
+
+out = Path(sys.argv[sys.argv.index('-o') + 1])
+sources = json.load(sys.stdin)
+name = out.parent.name
+replay = name.endswith('-timeout-replay')
+job = name.removesuffix('-timeout-replay')
+flag = out.parent.parent / (job + '-replay-running')
+if replay:
+    flag.touch()
+if 'cooldown' in job:
+    print('retrying sampling request (1/5 in 4s)... last status: 429 Too Many Requests',
+          file=sys.stderr, flush=True)
+    time.sleep(3)
+elif 'first-wins' in job and not replay:
+    until = time.monotonic() + 12
+    while not flag.exists() and time.monotonic() < until:
+        time.sleep(0.02)
+    if not flag.exists():
+        sys.exit(3)
+elif 'invalid-first' in job and not replay:
+    until = time.monotonic() + 12
+    while not flag.exists() and time.monotonic() < until:
+        time.sleep(0.02)
+    if not flag.exists():
+        sys.exit(3)
+    sources = {key: 'changed placeholder' for key in sources}
+elif 'replay-errors' in job and replay:
+    sys.exit(3)
+elif 'both-hang' in job or 'replay-errors' in job or not replay or 'first-wins' in job:
+    time.sleep(15)
+if 'full' in job and not (out.parent.parent / job / 'timing.json').exists():
+    sys.exit(3)
+label = 'second ' if replay else 'first '
+out.write_text(json.dumps({key: label + value for key, value in sources.items()}), encoding='utf-8')
+print(json.dumps({'type': 'turn.completed'}))
+""", encoding='utf-8')
+        (self.root / 'tmp').mkdir()
+        sources = {'p0': 'Example {v1}'}
+        cases = [
+            ('first-wins', 2, 'first Example {v1}'),
+            ('invalid-first', 2, 'second Example {v1}'),
+            ('full', 1, 'second Example {v1}'),
+            ('both-hang', 2, None),
+            ('replay-errors', 2, None),
+            ('cooldown', 2, 'first Example {v1}'),
+        ]
+        for name, limit, expected in cases:
+            with (
+                self.subTest(name=name),
+                patch('batch_translate.ROOT', self.root),
+                patch('batch_translate.CONCURRENCY', limit),
+                patch('batch_translate.FIRST_ATTEMPT_TIMEOUT', 30 if name == 'cooldown' else 2),
+                patch('batch_translate.REPLAY_TIMEOUT', 4),
+                patch('batch_translate.translation_codex', return_value=[sys.executable, '-I', '-B', str(cli)]),
+                patch('batch_translate.translation_profile', return_value=(profile, 'test')),
+                redirect_stdout(io.StringIO()) as translation_log,
+            ):
+                manager = BatchManager(self.root / ('job-' + name), cache_path=self.root / (name + '.db'))
+                with ExitStack() as cleanup:
+                    cleanup.callback(manager.pool.shutdown, wait=True)
+                    if name == 'cooldown':
+                        observe = manager.limit_requests
+
+                        def reach_timeout(identifier, delay):
+                            observe(identifier, delay)
+                            cleanup.enter_context(patch('batch_translate.FIRST_ATTEMPT_TIMEOUT', 0))
+
+                        cleanup.enter_context(patch.object(manager, 'limit_requests', side_effect=reach_timeout))
+                    if expected is None:
+                        with self.assertRaisesRegex(RuntimeError, '补跑后仍未完成'):
+                            manager.request(sources, name)
+                    else:
+                        result, _ = manager.request(sources, name)
+                        self.assertEqual(result['p0'], expected)
+                    self.assertEqual(manager.stats['active_batches'], 0)
+                    events = [json.loads(line) for line in
+                              (manager.job_dir / 'codex-calls.jsonl').read_text(encoding='utf-8').splitlines()]
+                    active = peak = 0
+                    for event in events:
+                        active += (event['event'] == 'codex_request_started') - (event['event'] == 'codex_request_finished')
+                        peak = max(peak, active)
+                        self.assertGreaterEqual(active, 0)
+                    self.assertEqual(active, 0)
+                    self.assertLessEqual(peak, limit)
+                    replay_path = self.root / 'tmp' / ('batch-' + name + '-timeout-replay')
+                    self.assertEqual(replay_path.is_dir(), name != 'cooldown')
+                    self.assertEqual(translation_log.getvalue().count('补跑时限'), int(name != 'cooldown'))
+                    if name == 'full':
+                        self.assertIn('并行名额已满', translation_log.getvalue())
+                    if name == 'first-wins':
+                        self.assertIn('采用第 1 次调用', translation_log.getvalue())
+                        self.assertFalse((replay_path / 'result.json').exists())
+                    with redirect_stdout(io.StringIO()) as gui_log:
+                        report_rate_limit_notices(manager.stats, 0)
+                    self.assertNotIn('补跑时限', gui_log.getvalue())
+                    self.assertNotIn('批次补跑后仍未完成', gui_log.getvalue())
+                    self.assertNotIn('采用第', gui_log.getvalue())
+                    if name == 'cooldown':
+                        self.assertEqual(manager.rate_limit_rounds, 1)
+
     def test_validation_retries_only_invalid_paragraph_and_keeps_cache(self):
         profile={'model':'unit-model','model_reasoning_effort':'low','model_provider':'openai'}
         calls=[]
@@ -279,7 +386,12 @@ print(json.dumps({'type': 'turn.completed'}))
             m=BatchManager(job_dir=self.root/'retry',runner=runner,cache_path=self.root/'retry.db')
             try:
                 sources={'p0':'Good {v1}', 'p1':'Bad {v2} {v3}'}
-                result,_=m.validated_batch(sources,'unit-batch')
+                with redirect_stdout(io.StringIO()) as translation_log:
+                    result,_=m.validated_batch(sources,'unit-batch')
+                self.assertIn('译文校验失败，批次 unit-batch 的段落 p1 开始第 1/2 次重试。', translation_log.getvalue())
+                with redirect_stdout(io.StringIO()) as gui_log:
+                    report_rate_limit_notices(m.stats, 0)
+                self.assertEqual(gui_log.getvalue(), '')
                 self.assertEqual(result['p1'],'译文 Bad {v2} {v3}')
                 self.assertEqual(calls,[sources,{'p1':sources['p1']}])
                 self.assertEqual(m.stats['validation_retries'],1)

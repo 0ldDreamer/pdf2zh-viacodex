@@ -152,7 +152,7 @@ def main():
     output_base=(args.output_dir or OUTPUT_ROOT).resolve()
     if output_base.exists() and not output_base.is_dir():
         raise ValueError('保存位置应为文件夹。')
-    destination=output_base/(stamp+'_'+source.stem[:65])
+    destination=output_base/(stamp+'_'+source.stem[:65].rstrip(' .'))
     destination.mkdir(parents=True)
     log=destination/'translation.log'
     manifest={'input':str(source),'input_sha256':original_hash,'pages':args.pages or 'all',
