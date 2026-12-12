@@ -97,6 +97,25 @@ def compose_compare(translated, original, indices, target):
         result.save(target, garbage=4, deflate=True)
 
 
+def output_pdf_path(destination, title, suffix, log):
+    max_name_bytes = 255 * 2
+    title_bytes = title.encode('utf-16-le')
+    suffix_bytes = suffix.encode('utf-16-le')
+    title_budget = max_name_bytes - len(suffix_bytes)
+    if title_budget < 0:
+        raise ValueError('输出文件名后缀超过 255 个 UTF-16 代码单元。')
+    if len(title_bytes) <= title_budget:
+        return destination / (title + suffix)
+
+    # The last code unit may be the first half of a supplementary character.
+    shortened = title_bytes[:title_budget].decode('utf-16-le', errors='ignore').rstrip(' .')
+    filename = shortened + suffix
+    with log.open('a', encoding='utf-8') as output_log:
+        print(f'[{datetime.datetime.now():%H:%M:%S}] 输出文件名超过 255 个 UTF-16 代码单元，已截断论文标题。'
+              f'原拟文件名：{title + suffix}；保存文件名：{filename}', file=output_log)
+    return destination / filename
+
+
 def report_rate_limit_notices(progress, seen):
     notices = progress.get('rate_limit_notices', [])
     for message in notices[seen:]:
@@ -232,11 +251,11 @@ def main():
             raise RuntimeError('译文页数与所选原文页数不一致，已停止交付。')
         outputs = []
         if args.output_mode in ('chinese', 'both'):
-            final = destination / f"{source.stem}_中文_{translation_filename}.pdf"
+            final = output_pdf_path(destination, source.stem, f"_中文_{translation_filename}.pdf", log)
             shutil.copy2(translated, final)
             outputs.append({'mode':'chinese', 'path':str(final), 'sha256':sha256(final), 'pages':len(indices)})
         if args.output_mode in ('bilingual', 'both'):
-            final = destination / f"{source.stem}_中英对照_{translation_filename}.pdf"
+            final = output_pdf_path(destination, source.stem, f"_中英对照_{translation_filename}.pdf", log)
             compose_compare(translated, source, indices, final)
             outputs.append({'mode':'bilingual', 'path':str(final), 'sha256':sha256(final), 'pages':len(indices), 'left':'zh', 'right':'original'})
         if sha256(source) != original_hash:
